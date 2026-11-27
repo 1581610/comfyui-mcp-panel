@@ -135,9 +135,20 @@ export const COMBO_REFRESH_NEVER_RAN = Symbol("combo-refresh-never-ran");
 export const FRONTEND_WIDGET_FLUSH_MS = 250;
 
 export function awaitFrontendWidgetFlush(timers) {
+  // 后台标签页或被其他窗口完全遮挡时，Chromium/Edge 会暂停 requestAnimationFrame 并深度节流
+  // setTimeout，导致 250ms 兜底也无法及时唤醒、阻塞非 <textarea> 控件的写回执。
+  // 不可见态直接通过纯微任务轮转完成同步写后的状态检查；前台可见态保持原有 rAF 逻辑不变。
+  let documentHidden = false;
+  try {
+    documentHidden =
+      typeof document !== "undefined" &&
+      (document?.hidden === true || document?.visibilityState === "hidden");
+  } catch {
+    documentHidden = false;
+  }
   const flush = new Promise((resolve) => {
     queueMicrotask(() => {
-      if (typeof requestAnimationFrame === "function") {
+      if (!documentHidden && typeof requestAnimationFrame === "function") {
         requestAnimationFrame(() => queueMicrotask(resolve));
       } else {
         queueMicrotask(resolve);
