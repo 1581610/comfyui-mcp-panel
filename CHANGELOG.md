@@ -6,6 +6,11 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.15.186] - 2026-12-01
+
+### Added
+- Bundled `web/js/workbench-autostart.js` directly into `comfyui-agent-panel` so ComfyUI only needs a single custom node directory for both the Agent Panel sidebar and automatic bridge attachment (with cross-tab Web Locks leadership and global duplicate-registration guard).
+
 ## [0.15.185] - 2026-11-27
 
 ### Fixed
