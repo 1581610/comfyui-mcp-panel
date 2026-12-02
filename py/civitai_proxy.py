@@ -30,6 +30,11 @@ import socket
 import time
 from urllib.parse import urlencode, urlparse
 
+try:
+    from .origin_guard import cross_origin_denial as _cross_origin_denial
+except ImportError:
+    from origin_guard import cross_origin_denial as _cross_origin_denial
+
 _log = logging.getLogger("comfyui_mcp_panel.civitai")
 
 # --- CivitAI contract (mirrors comfyui-mcp-mobile/lib/features/civitai) ---------
@@ -157,7 +162,8 @@ def _pkce_pair():
 
 def _host_ok(url):
     try:
-        return urlparse(url).hostname in _ALLOWED_HOSTS
+        parsed = urlparse(url)
+        return parsed.scheme == "https" and parsed.hostname in _ALLOWED_HOSTS
     except Exception:
         return False
 
@@ -295,9 +301,14 @@ def register(routes, web):
     async def _civitai_api(request):
         # Body: {url, method?, headers?, body?, auth?}. `url` must be an allow-listed
         # CivitAI host. Retries 503/429 with backoff (mirrors the mobile _get()).
+        reason = _cross_origin_denial(request)
+        if reason is not None:
+            return _proxy_error(web, "cross-origin requests are not allowed", 403)
         try:
             spec = await request.json()
         except Exception:
+            return _proxy_error(web, "the panel sent an invalid JSON request spec", 400)
+        if not isinstance(spec, dict):
             return _proxy_error(web, "the panel sent an invalid JSON request spec", 400)
         url = spec.get("url")
         if not isinstance(url, str) or not _host_ok(url):
@@ -315,49 +326,96 @@ def register(routes, web):
                 headers.setdefault("content-type", "application/json")
             for attempt in range(3):
                 try:
-                    async with session.request(
-                        method, url, data=data, headers=headers
-                    ) as resp:
-                        if resp.status in (429, 503) and attempt < 2:
-                            import asyncio
+                    current_url = url
+                    current_method = method
+                    current_data = data
+                    current_headers = dict(headers)
+                    for _hop in range(4):
+                        async with session.request(
+                            current_method,
+                            current_url,
+                            data=current_data,
+                            headers=current_headers,
+                            allow_redirects=False,
+                        ) as resp:
+                            if resp.status in (301, 302, 303, 307, 308):
+                                loc = resp.headers.get("Location")
+                                if not loc or _hop >= 3:
+                                    return _proxy_error(
+                                        web,
+                                        "CivitAI returned an unsupported redirect chain",
+                                        502,
+                                    )
+                                try:
+                                    base_u = URL(current_url)
+                                    next_u = base_u.join(URL(loc))
+                                except ValueError:
+                                    return _proxy_error(
+                                        web,
+                                        "CivitAI returned a malformed redirect Location",
+                                        502,
+                                    )
+                                next_url = str(next_u)
+                                if (base_u.scheme == "https" and next_u.scheme != "https") or not _host_ok(next_url):
+                                    return _proxy_error(
+                                        web,
+                                        "redirect target host is not on the CivitAI allow-list",
+                                        400,
+                                    )
+                                if next_u.origin() != base_u.origin():
+                                    current_headers = {
+                                        k: v for k, v in current_headers.items() if k.lower() != "authorization"
+                                    }
+                                current_url = next_url
+                                if resp.status == 303 or (resp.status in (301, 302) and current_method == "POST"):
+                                    current_method = "GET"
+                                    current_data = None
+                                    current_headers = {
+                                        k: v
+                                        for k, v in current_headers.items()
+                                        if k.lower() not in ("content-type", "content-length")
+                                    }
+                                continue
+                            if resp.status in (429, 503) and attempt < 2:
+                                import asyncio
 
-                            await asyncio.sleep(0.35 * (2**attempt))
-                            continue
-                        # Read in bounded chunks rather than resp.text(): the
-                        # body is untrusted and, on an error, is exactly what
-                        # the panel now quotes back to the user (#705), so it
-                        # must not be able to grow without limit on the way.
-                        buf = bytearray()
-                        over = False
-                        async for chunk in resp.content.iter_chunked(1 << 16):
-                            buf += chunk
-                            if len(buf) > _API_CAP:
-                                over = True
+                                await asyncio.sleep(0.35 * (2**attempt))
                                 break
-                        if over:
-                            return _proxy_error(
-                                web,
-                                "CivitAI's response exceeded the {} MB proxy limit and was "
-                                "discarded rather than truncated".format(_API_CAP // (1024 * 1024)),
-                                502,
+                            # Read in bounded chunks rather than resp.text(): the
+                            # body is untrusted and, on an error, is exactly what
+                            # the panel now quotes back to the user (#705), so it
+                            # must not be able to grow without limit on the way.
+                            buf = bytearray()
+                            over = False
+                            async for chunk in resp.content.iter_chunked(1 << 16):
+                                buf += chunk
+                                if len(buf) > _API_CAP:
+                                    over = True
+                                    break
+                            if over:
+                                return _proxy_error(
+                                    web,
+                                    "CivitAI's response exceeded the {} MB proxy limit and was "
+                                    "discarded rather than truncated".format(_API_CAP // (1024 * 1024)),
+                                    502,
+                                )
+                            try:
+                                text = buf.decode(resp.charset or "utf-8", errors="replace")
+                            except LookupError:
+                                # Upstream named a charset this Python doesn't know;
+                                # decode permissively rather than 500 on the panel.
+                                text = buf.decode("utf-8", errors="replace")
+                            # NOTE: the body is forwarded VERBATIM with the upstream
+                            # status — the panel's client is what turns it into a
+                            # user-facing sentence (bounded, credential-redacted,
+                            # attributed; see describeUpstreamFailure). content_type
+                            # is stamped json even when CivitAI answered with HTML,
+                            # so the client sniffs the body and never trusts this.
+                            return web.Response(
+                                body=text,
+                                status=resp.status,
+                                content_type="application/json",
                             )
-                        try:
-                            text = buf.decode(resp.charset or "utf-8", errors="replace")
-                        except LookupError:
-                            # Upstream named a charset this Python doesn't know;
-                            # decode permissively rather than 500 on the panel.
-                            text = buf.decode("utf-8", errors="replace")
-                        # NOTE: the body is forwarded VERBATIM with the upstream
-                        # status — the panel's client is what turns it into a
-                        # user-facing sentence (bounded, credential-redacted,
-                        # attributed; see describeUpstreamFailure). content_type
-                        # is stamped json even when CivitAI answered with HTML,
-                        # so the client sniffs the body and never trusts this.
-                        return web.Response(
-                            body=text,
-                            status=resp.status,
-                            content_type="application/json",
-                        )
                 except Exception as e:  # network flake
                     if attempt == 2:
                         return _proxy_error(web, "could not reach CivitAI: " + str(e), 502, retryable=True)
@@ -581,6 +639,9 @@ def register(routes, web):
         return web.json_response({"signed_in": bool(access)})
 
     @routes.post("/comfyui_mcp_panel/civitai/oauth/logout")
-    async def _oauth_logout(_request):
+    async def _oauth_logout(request):
+        reason = _cross_origin_denial(request)
+        if reason is not None:
+            return _proxy_error(web, "cross-origin requests are not allowed", 403)
         _clear_tokens()
         return web.json_response({"ok": True})

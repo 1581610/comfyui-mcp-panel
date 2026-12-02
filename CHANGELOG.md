@@ -6,6 +6,13 @@ All notable changes to this project are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [0.15.187] - 2026-12-02
+
+### Fixed
+- Offloaded blocking loopback bridge probes (`/status`, `/backends`, `/connect`, `/disconnect`, `/reload`, `/hard_restart`) to worker threads via `asyncio.to_thread` with in-flight `/status` coalescing and total probe deadlines, eliminating 2.4s ComfyUI event-loop freezes on Windows when no orchestrator is listening.
+- Added same-origin enforcement across all mutating panel routes (`/advertise_bridge`, `/connect`, `/disconnect`, `/reload`, `/hard_restart`, `/apps*`, `/civitai/api`, `/civitai/oauth/logout`, `/training/resolve-paths`), enforced `Content-Type: application/json` on `/advertise_bridge`, required HTTPS on `/civitai/api`, restricted redirects to allow-listed CivitAI HTTPS hosts, and stripped `Authorization` headers across cross-origin redirects.
+- Extended `/status` port discovery to honor custom loopback `comfyui-mcp.bridgeUrl.single` ports written to `comfy.settings.json`.
+
 ## [0.15.186] - 2026-12-01
 
 ### Added

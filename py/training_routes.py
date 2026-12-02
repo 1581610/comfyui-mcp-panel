@@ -25,6 +25,11 @@ import pathlib
 import stat as stat_module
 from os import environ  # bare-name on purpose — see root __init__.py (Registry scanner)
 
+try:
+    from .origin_guard import cross_origin_denial as _cross_origin_denial
+except ImportError:
+    from origin_guard import cross_origin_denial as _cross_origin_denial
+
 logger = logging.getLogger(__name__)
 
 # Formats the trainer accepts (mirrors train_prepare_dataset's IMAGE_EXTS) —
@@ -129,6 +134,9 @@ def register(routes, web):
 
     @routes.post("/comfyui_mcp_panel/training/resolve-paths")
     async def _resolve_paths(request):
+        reason = _cross_origin_denial(request)
+        if reason is not None:
+            return web.json_response({"error": reason}, status=403)
         try:
             spec = await request.json()
         except Exception:

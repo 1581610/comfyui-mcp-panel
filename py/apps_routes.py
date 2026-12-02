@@ -38,6 +38,11 @@ import re
 import uuid as uuid_module
 from os import environ  # bare-name on purpose — see root __init__.py (Registry scanner)
 
+try:
+    from .origin_guard import cross_origin_denial as _cross_origin_denial
+except ImportError:
+    from origin_guard import cross_origin_denial as _cross_origin_denial
+
 logger = logging.getLogger(__name__)
 
 # Caps: prompt.json can legitimately hold embedded images (base64) so it's
@@ -285,6 +290,9 @@ def register(routes, web):
 
     @routes.post("/comfyui_mcp_panel/apps")
     async def _create_app(request):
+        reason = _cross_origin_denial(request)
+        if reason is not None:
+            return web.json_response({"error": reason}, status=403)
         try:
             body = await request.json()
         except Exception:
@@ -410,6 +418,9 @@ def register(routes, web):
 
     @routes.put("/comfyui_mcp_panel/apps/{id}")
     async def _update_app(request):
+        reason = _cross_origin_denial(request)
+        if reason is not None:
+            return web.json_response({"error": reason}, status=403)
         try:
             bdir = _bundle_dir(_apps_root(), request.match_info["id"])
         except ValueError as exc:
@@ -468,6 +479,9 @@ def register(routes, web):
 
     @routes.delete("/comfyui_mcp_panel/apps/{id}")
     async def _delete_app(request):
+        reason = _cross_origin_denial(request)
+        if reason is not None:
+            return web.json_response({"error": reason}, status=403)
         try:
             bdir = _bundle_dir(_apps_root(), request.match_info["id"])
         except ValueError as exc:
@@ -499,6 +513,9 @@ def register(routes, web):
 
     @routes.post("/comfyui_mcp_panel/apps/{id}/run")
     async def _run_app(request):
+        reason = _cross_origin_denial(request)
+        if reason is not None:
+            return web.json_response({"error": reason}, status=403)
         try:
             bdir = _bundle_dir(_apps_root(), request.match_info["id"])
         except ValueError as exc:

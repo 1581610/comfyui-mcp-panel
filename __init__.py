@@ -33,13 +33,16 @@ Env knobs:
 - ``COMFYUI_URL`` — the ComfyUI the agent targets (auto-detected otherwise).
 """
 
+import asyncio
 import base64
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
 import sys
+import time
 
 # Bare-name imports on purpose. The registry's static scanner is a plain-text
 # matcher, so it flags the dotted module-attribute spellings of these two APIs —
@@ -244,61 +247,39 @@ def _read_launcher_config():
 #  - A frontend dev server on another port talking to this API is cross-origin
 #    by definition and is refused here. That is the rule working, not a bug.
 # ---------------------------------------------------------------------------
-_BROWSER_ORIGIN_SCHEMES = ("http", "https")
-_CROSS_ORIGIN_REASON = "cross_origin_denied"
+def _load_origin_guard():
+    try:
+        from .py import origin_guard
+
+        return origin_guard
+    except ImportError:
+        guard_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "py", "origin_guard.py"
+        )
+        spec = importlib.util.spec_from_file_location("_cmcp_origin_guard", guard_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+
+_ORIGIN_GUARD = _load_origin_guard()
+_BROWSER_ORIGIN_SCHEMES = _ORIGIN_GUARD.BROWSER_ORIGIN_SCHEMES
+_CROSS_ORIGIN_REASON = _ORIGIN_GUARD.CROSS_ORIGIN_REASON
 _CROSS_ORIGIN_MESSAGE = (
     "Refused: this endpoint only answers the ComfyUI page it was served from."
 )
 
 
 def _request_authority(value):
-    """``host[:port]``, lowercased, with a default HTTP(S) port dropped.
-
-    Accepts a full URL (an ``Origin`` or ``Referer``) or a bare ``Host`` header
-    value. Returns ``""`` when there is no parseable host — and ``""`` never
-    compares equal to a real authority, so the caller fails closed on garbage."""
-    if not isinstance(value, str):
-        return ""
-    raw = value.strip().lower()
-    if not raw:
-        return ""
-    if "://" not in raw:
-        raw = "//" + raw
-    try:
-        from urllib.parse import urlsplit
-
-        parts = urlsplit(raw)
-        host = parts.hostname or ""
-        port = parts.port
-    except (ValueError, TypeError):
-        return ""
-    if not host:
-        return ""
-    if port is None or port in (80, 443):
-        return host
-    return "{}:{}".format(host, port)
+    return _ORIGIN_GUARD.request_authority(value)
 
 
 def _cross_origin_denial(request):
-    """``None`` when the request may proceed, else a short refusal reason.
+    return _ORIGIN_GUARD.cross_origin_denial(request)
 
-    The allow-rule and the reasoning behind every clause are in the block
-    comment above — read it before changing anything here."""
-    headers = getattr(request, "headers", None) or {}
-    declared = headers.get("Origin")
-    if declared is None:
-        declared = headers.get("Referer")
-    if declared is None:
-        # No browser origin declared at all: not a cross-site page.
-        return None
-    scheme = declared.split("://", 1)[0].strip().lower() if "://" in declared else ""
-    if scheme not in _BROWSER_ORIGIN_SCHEMES:
-        # Covers the literal "null" and extension/data origins.
-        return _CROSS_ORIGIN_REASON
-    served = _request_authority(headers.get("Host"))
-    if not served or _request_authority(declared) != served:
-        return _CROSS_ORIGIN_REASON
-    return None
+
+def _is_json_content_type(request):
+    return _ORIGIN_GUARD.is_json_content_type(request)
 
 
 # The launcher's reply is reflected into the browser, so it is copied field by
@@ -691,8 +672,9 @@ def _probe_bridge(host, port, timeout=_PROBE_TIMEOUT_S):
             {"type": "hello", "tab_id": "pack-probe", "backend": "claude"}
         ).encode("utf-8")
     )
+    deadline = time.monotonic() + max(0.05, float(timeout))
     with socket(AF_INET, SOCK_STREAM) as probe:
-        probe.settimeout(timeout)
+        probe.settimeout(max(0.05, deadline - time.monotonic()))
         if probe.connect_ex((host, port)) != 0:
             return result
         result["port_held_by_other_process"] = True
@@ -718,10 +700,16 @@ def _probe_bridge(host, port, timeout=_PROBE_TIMEOUT_S):
             buf = b""
             upgraded = False
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return result
+                probe.settimeout(remaining)
                 chunk = reader.read1(4096)
                 if not chunk:
                     return result
                 buf += chunk
+                if len(buf) > 65536:
+                    return result
                 if not upgraded:
                     end = buf.find(b"\r\n\r\n")
                     if end < 0:
@@ -784,19 +772,59 @@ def _port_of_local_url(url):
     return port
 
 
+_MAX_SETTINGS_BYTES = 4 * 1024 * 1024
+_SETTINGS_BRIDGE_KEY = "comfyui-mcp.bridgeUrl.single"
+
+
+def _configured_settings_bridge_port():
+    """Read an explicit loopback bridge port from ComfyUI's comfy.settings.json, if any."""
+    user_dir = ""
+    try:
+        import folder_paths  # type: ignore
+
+        getter = getattr(folder_paths, "get_user_directory", None)
+        if callable(getter):
+            candidate = getter()
+            if isinstance(candidate, str) and candidate.strip():
+                user_dir = candidate.strip()
+    except Exception:
+        user_dir = ""
+    if not user_dir:
+        base = _local_comfyui_path()
+        if base:
+            user_dir = os.path.join(base, "user")
+    if not user_dir:
+        return None
+    settings_path = os.path.join(user_dir, "default", "comfy.settings.json")
+    try:
+        if os.path.islink(settings_path) or not os.path.isfile(settings_path):
+            return None
+        if os.path.getsize(settings_path) > _MAX_SETTINGS_BYTES:
+            return None
+        with open(settings_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _port_of_local_url(data.get(_SETTINGS_BRIDGE_KEY))
+
+
 def _status_probe_ports():
-    """Advertised local port, compiled default, then legacy 9180.
+    """Advertised local port, user settings port, compiled default, then legacy 9180.
 
     Deduped, first protocol peer wins. 9180 is always tried when 9199 is
     silent so `/status.running` cannot mean "no orchestrator exists".
     """
     ports = []
-    advertised = _port_of_local_url(_ADVERTISED_LOCAL_URL)
-    if advertised:
-        ports.append(advertised)
-    for port in (_BRIDGE_PORT, _LEGACY_BRIDGE_PORT):
-        if port not in ports:
-            ports.append(port)
+    for candidate in (
+        _port_of_local_url(_ADVERTISED_LOCAL_URL),
+        _configured_settings_bridge_port(),
+        _BRIDGE_PORT,
+        _LEGACY_BRIDGE_PORT,
+    ):
+        if candidate and candidate not in ports:
+            ports.append(candidate)
     return ports
 
 
@@ -937,6 +965,9 @@ def _status_bridge_url(live_port=None):
         return "ws://{}:{}".format(_BRIDGE_HOST, live_port)
     if _ADVERTISED_LOCAL_URL:
         return _ADVERTISED_LOCAL_URL
+    configured_port = _configured_settings_bridge_port()
+    if configured_port is not None:
+        return "ws://{}:{}".format(_BRIDGE_HOST, configured_port)
     return "ws://{}:{}".format(_BRIDGE_HOST, _BRIDGE_PORT)
 
 
@@ -1272,20 +1303,48 @@ def _register_routes():
             headers={"Cache-Control": "no-store"},
         )
 
+    _status_inflight = None
+
     @routes.get("/comfyui_mcp_panel/status")
     async def _status(_request):
-        return web.json_response(_status_body())
+        nonlocal _status_inflight
+        # Offload blocking loopback socket probes from ComfyUI's single-threaded
+        # aiohttp event loop and coalesce concurrent /status polls in flight.
+        if _status_inflight is None or _status_inflight.done():
+            task = asyncio.create_task(asyncio.to_thread(_status_body))
+            _status_inflight = task
+
+            def _clear(done_task):
+                nonlocal _status_inflight
+                if _status_inflight is done_task:
+                    _status_inflight = None
+                if not done_task.cancelled():
+                    with contextlib.suppress(Exception):
+                        done_task.exception()
+
+            task.add_done_callback(_clear)
+        body = await asyncio.shield(_status_inflight)
+        return web.json_response(body)
 
     _register_launcher_routes(routes, web)
 
     @routes.post("/comfyui_mcp_panel/advertise_bridge")
     async def _advertise_bridge(_request):
-        # A local orchestrator driving this remote pod (`connect <this-pod>`) POSTs
-        # the public wss:// URL of its secure bridge here so the browser panel can
-        # fetch and use it — no URL copy/paste. Restricted to wss:// so a stray POST
-        # can't redirect the panel to an arbitrary/insecure endpoint. The same call
-        # may also carry the local ws://127.0.0.1:<port> (mcp#2030); that is the
-        # authoritative loopback dial target.
+        # Refuse cross-origin browser requests and non-JSON simple POSTs so an
+        # unrelated webpage cannot overwrite the advertised bridge URL via a
+        # preflightless text/plain fetch while keeping out-of-band orchestrator
+        # heartbeats (no Origin header, Content-Type: application/json) working.
+        reason = _cross_origin_denial(_request)
+        if reason is not None:
+            return web.json_response(
+                {"ok": False, "error": reason, "message": _CROSS_ORIGIN_MESSAGE},
+                status=403,
+            )
+        if not _is_json_content_type(_request):
+            return web.json_response(
+                {"ok": False, "message": "Content-Type must be application/json"},
+                status=415,
+            )
         try:
             body = await _request.json()
         except Exception:
@@ -1308,28 +1367,33 @@ def _register_routes():
 
     @routes.get("/comfyui_mcp_panel/backends")
     async def _backends(_request):
-        # Discovery for the panel's backend picker: each known backend with its
-        # mapped port, whether an orchestrator is running there, and per-provider
-        # readiness (cli/auth/ready) so the panel can show an onboarding card.
-        # Probe each distinct port once — every backend shares the single bridge.
-        probe_by_port = {}
-        backends = []
-        for b in _BACKEND_PORTS:
-            port = _backend_port(b)
-            if port not in probe_by_port:
-                probe_by_port[port] = _orchestrator_probe(port)
-            backends.append(_backend_status(b, running=probe_by_port[port]["running"]))
-        return web.json_response(
-            {
+        # Discovery for the panel's backend picker: run blocking socket & CLI
+        # probes off the aiohttp event loop so ComfyUI stays responsive.
+        def _build_backends():
+            probe_by_port = {}
+            backends = []
+            for b in _BACKEND_PORTS:
+                port = _backend_port(b)
+                if port not in probe_by_port:
+                    probe_by_port[port] = _orchestrator_probe(port)
+                backends.append(_backend_status(b, running=probe_by_port[port]["running"]))
+            return {
                 "backends": backends,
                 "any_ready": any(b["ready"] for b in backends),
                 "can_spawn": False,
                 "start_command": _start_command(_detect_comfyui_url()),
             }
-        )
+
+        return web.json_response(await asyncio.to_thread(_build_backends))
 
     @routes.post("/comfyui_mcp_panel/connect")
     async def _connect(_request):
+        reason = _cross_origin_denial(_request)
+        if reason is not None:
+            return web.json_response(
+                {"ok": False, "error": reason, "message": _CROSS_ORIGIN_MESSAGE},
+                status=403,
+            )
         # Backend selector: ?backend=codex query param OR {"backend": "codex"} JSON
         # body. Absent → "claude". Optional ?comfyui_url= (panel remote-URL setting)
         # shapes the start command. We NEVER spawn: if an orchestrator is already
@@ -1359,7 +1423,7 @@ def _register_routes():
                 status=400,
             )
         port = _backend_port(backend)
-        probe, live_port = _live_bridge_probe()
+        probe, live_port = await asyncio.to_thread(_live_bridge_probe)
         bridge_url = _status_bridge_url(live_port if probe["running"] else None)
         if probe["running"]:
             return web.json_response(
@@ -1392,21 +1456,35 @@ def _register_routes():
 
     @routes.post("/comfyui_mcp_panel/disconnect")
     async def _disconnect(_request):
+        reason = _cross_origin_denial(_request)
+        if reason is not None:
+            return web.json_response(
+                {"ok": False, "error": reason, "message": _CROSS_ORIGIN_MESSAGE},
+                status=403,
+            )
         # This pack never spawns the orchestrator, so there is nothing for it to
         # stop — a user-run orchestrator is theirs to manage. Report current state.
+        running = await asyncio.to_thread(_orchestrator_running)
         return web.json_response(
-            {"ok": True, "stopped": False, "running": _orchestrator_running()}
+            {"ok": True, "stopped": False, "running": running}
         )
 
     @routes.post("/comfyui_mcp_panel/reload")
     async def _reload(_request):
+        reason = _cross_origin_denial(_request)
+        if reason is not None:
+            return web.json_response(
+                {"ok": False, "error": reason, "message": _CROSS_ORIGIN_MESSAGE},
+                status=403,
+            )
         # Reloading orchestrator code means restarting that process, which the
         # user owns. Tell them how; never touch the process from here.
         cmd = _start_command(_detect_comfyui_url())
+        running = await asyncio.to_thread(_orchestrator_running)
         return web.json_response(
             {
                 "ok": False,
-                "running": _orchestrator_running(),
+                "running": running,
                 "port": _BRIDGE_PORT,
                 "start_command": cmd,
                 "message": "Restart the orchestrator to pick up new code:\n    " + cmd,
@@ -1416,11 +1494,18 @@ def _register_routes():
 
     @routes.post("/comfyui_mcp_panel/hard_restart")
     async def _hard_restart(_request):
+        reason = _cross_origin_denial(_request)
+        if reason is not None:
+            return web.json_response(
+                {"ok": False, "error": reason, "message": _CROSS_ORIGIN_MESSAGE},
+                status=403,
+            )
         cmd = _start_command(_detect_comfyui_url())
+        running = await asyncio.to_thread(_orchestrator_running)
         return web.json_response(
             {
                 "ok": False,
-                "running": _orchestrator_running(),
+                "running": running,
                 "port": _BRIDGE_PORT,
                 "start_command": cmd,
                 "message": "Stop the running orchestrator and start it again:\n    " + cmd,
